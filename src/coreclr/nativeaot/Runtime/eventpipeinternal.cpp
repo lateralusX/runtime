@@ -2,7 +2,18 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 #include "common.h"
+
+#ifdef FEATURE_PERFTRACING
+
+#include "gcenv.h"
 #include "Pal.h"
+#include "thread.h"
+#include "threadstore.h"
+#include "thread.inl"
+#include "threadstore.inl"
+
+#include "minipal/time.h"
+
 #include <eventpipe/ep.h>
 #include <eventpipe/ep-provider.h>
 #include <eventpipe/ep-config.h>
@@ -13,9 +24,135 @@
 #include <eventpipe/ep-metadata-generator.h>
 #include <eventpipe/ep-event-payload.h>
 #include <eventpipe/ep-buffer-manager.h>
-#include "minipal/time.h"
+#include <eventpipe/ep-rt.h>
+#include "AsyncCallstackSampler.h"
 
-#ifdef FEATURE_PERFTRACING
+class AsyncDispatcherTlsLocation
+{
+    TypeManager *m_typeManager;
+    uint32_t m_moduleIndex;
+    uint32_t m_typeIndex;
+    uintptr_t m_offset;
+
+    static bool Contains(Object *storage, void *slot, uintptr_t *offset)
+    {
+        if (storage == nullptr || (uintptr_t)slot < (uintptr_t)storage)
+        {
+            return false;
+        }
+
+        uintptr_t relative = (uintptr_t)slot - (uintptr_t)storage;
+        if (relative > storage->GetSize() - sizeof(ObjHeader) - sizeof(void *))
+        {
+            return false;
+        }
+
+        *offset = relative;
+        return true;
+    }
+
+public:
+
+    bool Initialize(Thread *thread, void *slot)
+    {
+        m_typeManager = nullptr;
+        for (InlinedThreadStaticRoot *root = thread->GetInlinedThreadStaticList(); root != nullptr; root = root->m_next)
+        {
+            if (Contains(root->m_threadStaticsBase, slot, &m_offset))
+            {
+                m_typeManager = root->m_typeManager;
+                return true;
+            }
+        }
+
+        Array *modules = (Array *)*thread->GetThreadStaticStorage();
+        if (modules != nullptr)
+        {
+            for (m_moduleIndex = 0; m_moduleIndex < modules->GetArrayLength(); ++m_moduleIndex)
+            {
+                Array *types = ((Array **)modules->GetArrayData())[m_moduleIndex];
+                if (types == nullptr)
+                {
+                    continue;
+                }
+
+                for (m_typeIndex = 0; m_typeIndex < types->GetArrayLength(); ++m_typeIndex)
+                {
+                    if (Contains(((Object **)types->GetArrayData())[m_typeIndex], slot, &m_offset))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    void **Resolve(Thread *thread)
+    {
+        Object *storage = nullptr;
+        if (m_typeManager != nullptr)
+        {
+            for (InlinedThreadStaticRoot *root = thread->GetInlinedThreadStaticList(); root != nullptr; root = root->m_next)
+            {
+                if (root->m_typeManager == m_typeManager)
+                {
+                    storage = root->m_threadStaticsBase;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            Array *modules = (Array *)*thread->GetThreadStaticStorage();
+            if (modules != nullptr && m_moduleIndex < modules->GetArrayLength())
+            {
+                Array *types = ((Array **)modules->GetArrayData())[m_moduleIndex];
+                if (types != nullptr && m_typeIndex < types->GetArrayLength())
+                {
+                    storage = ((Object **)types->GetArrayData())[m_typeIndex];
+                }
+            }
+        }
+
+        return storage != nullptr ? (void **)((uint8_t *)storage + m_offset) : nullptr;
+    }
+};
+
+static void SampleAsyncCallstacks(void *data)
+{
+    AsyncCallstackSamplingContext *sample = (AsyncCallstackSamplingContext *)data;
+    Thread *requestingThread = ThreadStore::GetCurrentThread();
+    AsyncDispatcherTlsLocation location;
+
+    sample->timestamp = minipal_hires_ticks();
+
+    // Threads are suspended; reads of other threads' objects must not trigger a GC.
+    ASSERT(!requestingThread->IsDoNotTriggerGcSet());
+    requestingThread->SetDoNotTriggerGc();
+
+    if (location.Initialize(requestingThread, sample->tlsSlot))
+    {
+        FOREACH_THREAD(thread)
+        {
+            void **slot = location.Resolve(thread);
+            PTR_VOID stackLow, stackHigh;
+            thread->GetStackBounds(&stackLow, &stackHigh);
+            sample->SampleRuntimeAsyncThread(thread->GetOSThreadId(), slot != nullptr ? *slot : nullptr, (uintptr_t)stackLow, (uintptr_t)stackHigh);
+        }
+        END_FOREACH_THREAD
+    }
+
+    requestingThread->ClearDoNotTriggerGc();
+}
+
+EXTERN_C int32_t QCALLTYPE EventPipeInternal_SampleAsyncCallstacks(
+    AsyncCallstackSamplingContext *context)
+{
+    ep_rt_aot_sample_profiler_sample_threads(SampleAsyncCallstacks, context);
+    return 1;
+}
 
 struct EventPipeEventInstanceData
 {

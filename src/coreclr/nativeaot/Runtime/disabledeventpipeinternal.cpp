@@ -14,6 +14,14 @@ struct EventPipeEventInstanceData;
 
 struct EventPipeSessionInfo;
 
+struct AsyncCallstackSamplingContext;
+
+EXTERN_C int32_t QCALLTYPE EventPipeInternal_SampleAsyncCallstacks(
+    AsyncCallstackSamplingContext *context)
+{
+    return 0;
+}
+
 EXTERN_C uint64_t QCALLTYPE EventPipeInternal_Enable(
     const WCHAR* outputFile,
     EventPipeSerializationFormat format,

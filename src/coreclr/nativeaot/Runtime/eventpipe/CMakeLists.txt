@@ -128,6 +128,7 @@ list(APPEND AOT_EVENTPIPE_SHIM_HEADERS
 
 
 list(APPEND AOT_EVENTPIPE_MANAGED_TO_NATIVE_SOURCES
+   ${RUNTIME_DIR}/AsyncCallstackSampler.cpp
    ${NATIVEAOT_RUNTIME_DIR}/eventpipeinternal.cpp
    ${NATIVEAOT_RUNTIME_DIR}/EnabledEventPipeInterface.cpp
    ${NATIVEAOT_RUNTIME_DIR}/runtimeeventinternal.cpp

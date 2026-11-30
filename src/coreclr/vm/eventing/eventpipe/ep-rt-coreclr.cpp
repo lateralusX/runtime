@@ -160,6 +160,37 @@ walk_managed_stack_for_threads (
 	ep_stack_contents_fini (current_stack_contents);
 }
 
+// Waits for any in-progress suspension; callers that prefer to skip must check first.
+void
+ep_rt_coreclr_sample_profiler_sample_threads (
+	void (*callback)(void *),
+	void *context)
+{
+	STATIC_CONTRACT_NOTHROW;
+
+	// Actually suspend managed execution.
+	ThreadSuspend::SuspendEE (ThreadSuspend::SUSPEND_REASON::SUSPEND_OTHER);
+
+	callback (context);
+
+	// Resume managed execution.
+	ThreadSuspend::RestartEE (true /* SuspendSucceeded */);
+}
+
+struct SamplingContext {
+	ep_rt_thread_handle_t thread;
+	EventPipeEvent *event;
+};
+
+static void
+write_sampling_events (void *data)
+{
+	STATIC_CONTRACT_NOTHROW;
+
+	SamplingContext *context = static_cast<SamplingContext *>(data);
+	walk_managed_stack_for_threads (context->thread, context->event);
+}
+
 void
 ep_rt_coreclr_sample_profiler_write_sampling_event_for_threads (
 	ep_rt_thread_handle_t sampling_thread,
@@ -172,16 +203,9 @@ ep_rt_coreclr_sample_profiler_write_sampling_event_for_threads (
 	if (ThreadSuspend::SysIsSuspendInProgress () || (ThreadSuspend::GetSuspensionThread () != 0))
 		return;
 
-	// Actually suspend managed execution.
-	ThreadSuspend::SuspendEE (ThreadSuspend::SUSPEND_REASON::SUSPEND_OTHER);
+	SamplingContext context = { sampling_thread, sampling_event };
 
-	// Walk all managed threads and capture stacks.
-	walk_managed_stack_for_threads (sampling_thread, sampling_event);
-
-	// Resume managed execution.
-	ThreadSuspend::RestartEE (true /* SuspendSucceeded */);
-
-	return;
+	ep_rt_coreclr_sample_profiler_sample_threads (write_sampling_events, &context);
 }
 
 void

@@ -55,6 +55,7 @@
 extern void ep_rt_coreclr_sample_profiler_enabled (EventPipeEvent *sampling_event);
 extern void ep_rt_coreclr_sample_profiler_session_enabled (void);
 extern void ep_rt_coreclr_sample_profiler_disabled (void);
+extern void ep_rt_coreclr_sample_profiler_sample_threads (void (*callback)(void *), void *context);
 
 static
 inline

@@ -92,24 +92,27 @@ ep_rt_aot_provider_config_init (
     }
 }
 
+// Waits for any in-progress suspension; callers that prefer to skip must check first.
 void
-ep_rt_aot_sample_profiler_write_sampling_event_for_threads (
-    ep_rt_thread_handle_t sampling_thread,
-    EventPipeEvent *sampling_event)
+ep_rt_aot_sample_profiler_sample_threads (void (*callback)(void *), void *context)
 {
     STATIC_CONTRACT_NOTHROW;
-    EP_ASSERT (sampling_thread != NULL);
 
     ThreadStore *thread_store = GetThreadStore ();
-
-    // Check to see if we can suspend managed execution.
-    if (thread_store->GetSuspendingThread () != NULL)
-        return;
 
     // Actually suspend managed execution.
     thread_store->LockThreadStore ();
     thread_store->SuspendAllThreads (false);
 
+    callback (context);
+
+    thread_store->ResumeAllThreads(false);
+    thread_store->UnlockThreadStore();
+}
+
+static void
+write_sampling_events (ep_rt_thread_handle_t sampling_thread, EventPipeEvent *sampling_event)
+{
     EventPipeStackContents stack_contents;
     EventPipeStackContents *current_stack_contents;
     current_stack_contents = ep_stack_contents_init (&stack_contents);
@@ -142,10 +145,36 @@ ep_rt_aot_sample_profiler_write_sampling_event_for_threads (
     END_FOREACH_THREAD
 
     ep_stack_contents_fini (current_stack_contents);
+}
 
-    // Resume managed execution.
-    thread_store->ResumeAllThreads(false);
-    thread_store->UnlockThreadStore();
+struct SamplingContext {
+    ep_rt_thread_handle_t thread;
+    EventPipeEvent *event;
+};
+
+static void
+write_sampling_events_callback (void *data)
+{
+    STATIC_CONTRACT_NOTHROW;
+
+    SamplingContext *context = static_cast<SamplingContext *>(data);
+    write_sampling_events (context->thread, context->event);
+}
+
+void
+ep_rt_aot_sample_profiler_write_sampling_event_for_threads (
+    ep_rt_thread_handle_t sampling_thread,
+    EventPipeEvent *sampling_event)
+{
+    STATIC_CONTRACT_NOTHROW;
+    EP_ASSERT (sampling_thread != NULL);
+
+    // Check to see if we can suspend managed execution.
+    if (GetThreadStore ()->GetSuspendingThread () != NULL)
+        return;
+
+    SamplingContext context = { sampling_thread, sampling_event };
+    ep_rt_aot_sample_profiler_sample_threads (write_sampling_events_callback, &context);
 }
 
 const ep_char8_t *
