@@ -14,6 +14,69 @@
 
 #ifdef FEATURE_PERFTRACING
 
+#include "threadsuspend.h"
+#include <eventpipe/ep-rt.h>
+#include "AsyncCallstackSampler.h"
+
+#ifdef FEATURE_MULTITHREADING
+namespace
+{
+    struct AsyncCallstackSamplingRuntimeContext
+    {
+        AsyncCallstackSamplingContext *sample;
+        FieldDesc *field;
+    };
+
+    static void SampleAsyncCallstacks(void *data)
+    {
+        _ASSERTE(ThreadSuspend::SysIsSuspended());
+        _ASSERTE(ThreadSuspend::GetSuspensionThread() == GetThread());
+        _ASSERTE(ThreadStore::HoldingThreadStore());
+        GCX_COOP();
+        GCX_FORBID();
+        CONTRACTL
+        {
+            GC_NOTRIGGER;
+            MODE_COOPERATIVE;
+        }
+        CONTRACTL_END;
+
+        AsyncCallstackSamplingRuntimeContext *context = (AsyncCallstackSamplingRuntimeContext *)data;
+        AsyncCallstackSamplingContext *sample = context->sample;
+        sample->timestamp = minipal_hires_ticks();
+        Thread *thread = nullptr;
+
+        while ((thread = ThreadStore::GetThreadList(thread)) != nullptr)
+        {
+            TADDR slot = thread->GetStaticFieldAddrNoCreate(context->field);
+            sample->SampleRuntimeAsyncThread(thread->GetOSThreadId64(), slot != 0 ? *(void **)slot : nullptr,
+                (uintptr_t)thread->GetCachedStackLimit(), (uintptr_t)thread->GetCachedStackBase());
+        }
+    }
+}
+#endif // FEATURE_MULTITHREADING
+
+extern "C" INT32 QCALLTYPE EventPipeInternal_SampleAsyncCallstacks(
+    AsyncCallstackSamplingContext *sample,
+    QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+    INT32 success = 0;
+
+    BEGIN_QCALL;
+#ifdef FEATURE_MULTITHREADING
+    AsyncCallstackSamplingRuntimeContext context = {
+        sample,
+        CoreLibBinder::GetField(FIELD__ASYNC_DISPATCHER_INFO__CURRENT) };
+
+    ep_rt_coreclr_sample_profiler_sample_threads(SampleAsyncCallstacks, &context);
+    success = 1;
+#endif // FEATURE_MULTITHREADING
+    END_QCALL;
+
+    return success;
+}
+
 extern "C" UINT64 QCALLTYPE EventPipeInternal_Enable(
     _In_z_ LPCWSTR outputFile,
     EventPipeSerializationFormat format,

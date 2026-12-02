@@ -52,6 +52,12 @@ extern "C" UINT64 QCALLTYPE EventPipeInternal_Enable(
 //!
 extern "C" void QCALLTYPE EventPipeInternal_Disable(UINT64 sessionID, QCallExceptionStatus* qcallError);
 
+struct AsyncCallstackSamplingContext;
+
+extern "C" INT32 QCALLTYPE EventPipeInternal_SampleAsyncCallstacks(
+    AsyncCallstackSamplingContext *context,
+    QCallExceptionStatus* qcallError);
+
 extern "C" BOOL QCALLTYPE EventPipeInternal_GetSessionInfo(UINT64 sessionID, EventPipeSessionInfo *pSessionInfo, QCallExceptionStatus* qcallError);
 
 extern "C" INT_PTR QCALLTYPE EventPipeInternal_CreateProvider(

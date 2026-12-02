@@ -17,6 +17,12 @@ namespace System.Runtime.CompilerServices
 {
     internal static partial class AsyncProfiler
     {
+#if !RUNTIME_ASYNC_SUPPORTED
+        internal static void RequestAsyncCallstackSampling()
+        {
+        }
+#endif
+
         internal enum AsyncEventID : byte
         {
             // V2 (RuntimeAsync) events.
@@ -47,6 +53,7 @@ namespace System.Runtime.CompilerServices
             ResetAsyncContinuationWrapperIndex = 21,
             AsyncProfilerMetadata = 22,
             AsyncProfilerSyncClock = 23,
+            SampledAsyncCallstack = 24,
         }
 
         // Per-event manifest entry: schema version + payload length-prefix size.
@@ -96,6 +103,7 @@ namespace System.Runtime.CompilerServices
             public const EventManifestEntry.PayloadLengthFieldSize ResetAsyncContinuationWrapperIndexPayloadLengthFieldSize = EventManifestEntry.PayloadLengthFieldSize.NoPayload;
             public const EventManifestEntry.PayloadLengthFieldSize AsyncProfilerMetadataPayloadLengthFieldSize = EventManifestEntry.PayloadLengthFieldSize.UShort;
             public const EventManifestEntry.PayloadLengthFieldSize AsyncProfilerSyncClockPayloadLengthFieldSize = EventManifestEntry.PayloadLengthFieldSize.Byte;
+            public const EventManifestEntry.PayloadLengthFieldSize SampledAsyncCallstackPayloadLengthFieldSize = CallstackPayloadLengthFieldSize;
 
             public static readonly EventManifestEntry[] Entries = BuildEntries();
 
@@ -137,6 +145,7 @@ namespace System.Runtime.CompilerServices
                     new EventManifestEntry(AsyncEventID.ResetAsyncContinuationWrapperIndex, 1, ResetAsyncContinuationWrapperIndexPayloadLengthFieldSize),
                     new EventManifestEntry(AsyncEventID.AsyncProfilerMetadata, 1, AsyncProfilerMetadataPayloadLengthFieldSize),
                     new EventManifestEntry(AsyncEventID.AsyncProfilerSyncClock, 1, AsyncProfilerSyncClockPayloadLengthFieldSize),
+                    new EventManifestEntry(AsyncEventID.SampledAsyncCallstack, 3, SampledAsyncCallstackPayloadLengthFieldSize),
                 ];
 
 #if DEBUG
@@ -218,15 +227,17 @@ namespace System.Runtime.CompilerServices
 
                     UpdateFlags();
                 }
+
+                RequestAsyncCallstackSampling();
             }
 
-            public static void EmitAsyncProfilerMetadataIfNeeded(AsyncThreadContext context)
+            public static void EmitAsyncProfilerMetadataIfNeeded(AsyncThreadContext context, bool force = false)
             {
-                if (s_metadataRevision != Revision)
+                if (force || s_metadataRevision != Revision)
                 {
                     lock (s_metadataRevisionLock)
                     {
-                        if (s_metadataRevision != Revision)
+                        if (force || s_metadataRevision != Revision)
                         {
                             // Metadata payload:
                             // [qpcFrequency (compressed uint64)]
@@ -691,6 +702,13 @@ namespace System.Runtime.CompilerServices
                 OsThreadId = Thread.CurrentOSThreadId;
             }
 
+            private AsyncThreadContext(bool isNullContext) : this()
+            {
+                _isNullContext = isNullContext;
+            }
+
+            private readonly bool _isNullContext;
+
             private EventBuffer _eventBuffer;
 
             public long LastEventTimestamp;
@@ -725,8 +743,19 @@ namespace System.Runtime.CompilerServices
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public static AsyncThreadContext Acquire(ref Info info)
             {
-                AsyncThreadContext context = Get(ref info);
-                Debug.Assert(!context.InUse);
+                return Acquire(Get(ref info));
+            }
+
+            // Only the owning thread acquires its context, so InUse being set means this thread re-entered
+            // (e.g. async work started from a synchronous EventListener callback during Flush).
+            // Nested events go to a null context to avoid corrupting the partially written buffer.
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static AsyncThreadContext Acquire(AsyncThreadContext context)
+            {
+                if (context.InUse)
+                {
+                    return AcquireNullContext();
+                }
 
                 context.InUse = true;
                 if (context.BlockContext)
@@ -737,16 +766,15 @@ namespace System.Runtime.CompilerServices
                 return context;
             }
 
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public static void Acquire(AsyncThreadContext context)
+            // Short-lived context that drops its events, so publishing can't re-enter. Re-entry is rare.
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            private static AsyncThreadContext AcquireNullContext()
             {
-                Debug.Assert(!context.InUse);
-
+                AsyncThreadContext context = new AsyncThreadContext(isNullContext: true);
+                context.ConfigRevision = Config.Revision;
+                context.ActiveEventKeywords = Config.ActiveEventKeywords;
                 context.InUse = true;
-                if (context.BlockContext)
-                {
-                    WaitOnBlockedAsyncThreadContext(context);
-                }
+                return context;
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -788,7 +816,6 @@ namespace System.Runtime.CompilerServices
                 if (t_asyncThreadContext != null)
                 {
                     context = Get();
-                    Debug.Assert(!context.InUse);
                 }
                 else
                 {
@@ -797,8 +824,7 @@ namespace System.Runtime.CompilerServices
                     context.ActiveEventKeywords = Config.ActiveEventKeywords;
                 }
 
-                Acquire(context);
-                return context;
+                return Acquire(context);
             }
 
             public void Reclaim()
@@ -855,6 +881,12 @@ namespace System.Runtime.CompilerServices
             [MethodImpl(MethodImplOptions.NoInlining)]
             private void InitializeBuffer()
             {
+                // Null contexts never get a buffer, so every write fails like an allocation failure.
+                if (_isNullContext)
+                {
+                    return;
+                }
+
                 try
                 {
                     _eventBuffer.Data = new byte[Config.EventBufferSize];
@@ -1302,7 +1334,7 @@ namespace System.Runtime.CompilerServices
             [MethodImpl(MethodImplOptions.NoInlining)]
             private static void CheckSlow(AsyncThreadContext context)
             {
-                AsyncThreadContext.Acquire(context);
+                context = AsyncThreadContext.Acquire(context);
                 ResetContext(context);
                 AsyncThreadContext.Release(context);
             }
@@ -1472,27 +1504,62 @@ namespace System.Runtime.CompilerServices
 
             private static void FlushCore(bool force)
             {
+                // CacheLock is reentrant and flushing invokes synchronous listener callbacks,
+                // skip nested flushes to keep the cache stable while it is being walked.
+                if (s_flushing)
+                {
+                    return;
+                }
+
+                s_flushing = true;
+                try
+                {
+                    FlushDeadContexts();
+                    FlushLiveContexts(force);
+                    Config.EmitSyncClockEventIfNeeded();
+                }
+                finally
+                {
+                    s_flushing = false;
+                }
+            }
+
+            private static void FlushDeadContexts()
+            {
                 // Make sure all dead threads are flushed and removed from the cache.
                 for (int i = s_cache.Count - 1; i >= 0; i--)
                 {
                     AsyncThreadContextHolder contextHolder = s_cache[i];
+                    AsyncThreadContext context = contextHolder.Context;
+                    // Synchronous listener callbacks can reenter flushing while an outer operation owns the context.
+                    if (context.BlockContext)
+                    {
+                        continue;
+                    }
+
                     if (!contextHolder.OwnerThread.TryGetTarget(out Thread? target) || !target.IsAlive)
                     {
                         // Thread is dead, flush its buffer and remove from cache.
-                        AsyncThreadContext context = contextHolder.Context;
-
                         Debug.Assert(!context.InUse);
+                        context.BlockContext = true;
                         context.InUse = true;
-
-                        context.Flush();
-
-                        context.Reclaim();
-                        s_cache.RemoveAt(i);
-
-                        context.InUse = false;
+                        try
+                        {
+                            context.Flush();
+                            context.Reclaim();
+                            s_cache.RemoveAt(i);
+                        }
+                        finally
+                        {
+                            context.InUse = false;
+                            context.BlockContext = false;
+                        }
                     }
                 }
+            }
 
+            private static void FlushLiveContexts(bool force)
+            {
                 long frequency = Stopwatch.Frequency;
 
                 // Look at live threads, only flush if forced or contexts that have been idle for 250 milliseconds.
@@ -1505,15 +1572,48 @@ namespace System.Runtime.CompilerServices
                 // Spin wait timeout, 100 milliseconds.
                 long spinWaitTimeout = frequency / 10;
 
-                foreach (AsyncThreadContextHolder contextHolder in s_cache)
+                // Index based loop, listener callbacks can add contexts to the cache while flushing.
+                for (int i = 0; i < s_cache.Count; i++)
                 {
+                    AsyncThreadContextHolder contextHolder = s_cache[i];
                     AsyncThreadContext context = contextHolder.Context;
+                    if (context.BlockContext)
+                    {
+                        continue;
+                    }
 
                     // Read LastEventTimestamp without atomics, could cause teared reads but not critical.
                     long lastEventWriteTimestamp = context.LastEventTimestamp;
-                    if (force || lastEventWriteTimestamp < idleWriteTimestamp)
+                    if (!force && lastEventWriteTimestamp >= idleWriteTimestamp)
                     {
-                        context.BlockContext = true;
+                        continue;
+                    }
+
+                    if (contextHolder.OwnerThread.TryGetTarget(out Thread? target) && target == Thread.CurrentThread)
+                    {
+                        // Flushing thread owns the context, InUse means it is held further up the callstack.
+                        // Mark it InUse while flushing so listener callbacks can't write into the published buffer.
+                        if (context.InUse)
+                        {
+                            continue;
+                        }
+
+                        context.InUse = true;
+                        try
+                        {
+                            FlushLiveContext(context, force || lastEventWriteTimestamp < idleReclaimBufferTimestamp);
+                        }
+                        finally
+                        {
+                            context.InUse = false;
+                        }
+
+                        continue;
+                    }
+
+                    context.BlockContext = true;
+                    try
+                    {
                         SpinWait sw = default;
                         long timeout = Stopwatch.GetTimestamp() + spinWaitTimeout;
                         while (context.InUse)
@@ -1533,19 +1633,24 @@ namespace System.Runtime.CompilerServices
 
                         if (!context.InUse)
                         {
-                            context.Flush();
-
-                            if (force || lastEventWriteTimestamp < idleReclaimBufferTimestamp)
-                            {
-                                context.Reclaim();
-                            }
+                            FlushLiveContext(context, force || lastEventWriteTimestamp < idleReclaimBufferTimestamp);
                         }
-
+                    }
+                    finally
+                    {
                         context.BlockContext = false;
                     }
                 }
+            }
 
-                Config.EmitSyncClockEventIfNeeded();
+            private static void FlushLiveContext(AsyncThreadContext context, bool reclaim)
+            {
+                context.Flush();
+
+                if (reclaim)
+                {
+                    context.Reclaim();
+                }
             }
 
             private sealed class AsyncThreadContextHolder
@@ -1567,6 +1672,9 @@ namespace System.Runtime.CompilerServices
             private static Timer? s_cleanupTimer;
 
             private static List<AsyncThreadContextHolder> s_cache = new List<AsyncThreadContextHolder>();
+
+            // Guarded by CacheLock.
+            private static bool s_flushing;
         }
 
         private static partial class AsyncCallstack
@@ -1794,37 +1902,7 @@ namespace System.Runtime.CompilerServices
 
                     if (!captureCallstack.Capture(buffer, ref currentIndex, out byte count))
                     {
-                        int maxReEmitOverhead = Serializer.MaxEventHeaderSize + Serializer.MaxAsyncEventHeaderSize + (byte)EventManifest.CallstackPayloadLengthFieldSize + MaxPayloadLength;
-                        int maxCallstackBytes = Math.Min(byte.MaxValue * T.MaxAsyncMethodFrameSize, eventBuffer.Data.Length - maxReEmitOverhead);
-
-                        byte[]? rentedArray = RentArray(maxCallstackBytes);
-                        if (rentedArray != null)
-                        {
-                            int length = currentIndex - startIndex;
-                            int index = length;
-
-                            Buffer.BlockCopy(buffer, startIndex, rentedArray, 0, length);
-                            captureCallstack.Capture(rentedArray, ref index, out count);
-
-                            // Rollback async event header before flushing.
-                            Serializer.RollbackAsyncEventHeader(context, in rollbackData);
-                            context.Flush();
-
-                            // Write the callstack again.
-                            if (Serializer.AsyncEventHeader(context, ref eventBuffer, context.LastEventTimestamp, 0, eventID, EventManifest.CallstackPayloadLengthFieldSize, MaxPayloadLength + index, out payloadLengthFieldOffset))
-                            {
-                                CallstackHeader(ref eventBuffer, eventID, parentDispatcherId, dispatcherId, continuationIndex, count);
-                                CallstackData(ref eventBuffer, rentedArray, index);
-                                Serializer.WriteAsyncEventPayloadLength(ref eventBuffer, eventID, EventManifest.CallstackPayloadLengthFieldSize, payloadLengthFieldOffset);
-                            }
-
-                            ArrayPool<byte>.Shared.Return(rentedArray);
-                        }
-                        else
-                        {
-                            // Rollback async event header since we can't write the callstack.
-                            Serializer.RollbackAsyncEventHeader(context, in rollbackData);
-                        }
+                        EmitAsyncCallstackOverflow(context, eventID, MaxPayloadLength, payloadLengthFieldOffset, in rollbackData, frameCountOffset, startIndex, currentIndex, ref captureCallstack);
                     }
                     else
                     {
@@ -1834,6 +1912,52 @@ namespace System.Runtime.CompilerServices
                         Serializer.WriteAsyncEventPayloadLength(ref eventBuffer, eventID, EventManifest.CallstackPayloadLengthFieldSize, payloadLengthFieldOffset);
                     }
                 }
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            private static bool EmitAsyncCallstackOverflow<T>(AsyncThreadContext context, AsyncEventID eventID, int maxPayloadLength, int payloadLengthFieldOffset, in Serializer.AsyncEventHeaderRollbackData rollbackData, int frameCountOffset, int startIndex, int currentIndex, ref T captureCallstack)
+                where T : ICaptureAsyncCallstack, allows ref struct
+            {
+                ref EventBuffer eventBuffer = ref context.EventBuffer;
+                byte[] buffer = eventBuffer.Data;
+                int maxReEmitOverhead = Serializer.MaxEventHeaderSize + Serializer.MaxAsyncEventHeaderSize + (byte)EventManifest.CallstackPayloadLengthFieldSize + maxPayloadLength;
+                int maxCallstackBytes = Math.Min(byte.MaxValue * T.MaxAsyncMethodFrameSize, eventBuffer.Data.Length - maxReEmitOverhead);
+
+                byte[]? rentedArray = RentArray(maxCallstackBytes);
+                if (rentedArray == null)
+                {
+                    // Rollback async event header since we can't write the callstack.
+                    Serializer.RollbackAsyncEventHeader(context, in rollbackData);
+                    return false;
+                }
+
+                int length = currentIndex - startIndex;
+                int index = length;
+
+                Buffer.BlockCopy(buffer, startIndex, rentedArray, 0, length);
+                captureCallstack.Capture(rentedArray, ref index, out byte count);
+
+                int headerOffset = payloadLengthFieldOffset + (byte)EventManifest.CallstackPayloadLengthFieldSize;
+                Span<byte> header = stackalloc byte[startIndex - headerOffset];
+                buffer.AsSpan(headerOffset, header.Length).CopyTo(header);
+                header[frameCountOffset - headerOffset] = count;
+
+                // Rollback async event header before flushing.
+                Serializer.RollbackAsyncEventHeader(context, in rollbackData);
+                context.Flush();
+
+                // Write the callstack again.
+                bool emitted = Serializer.AsyncEventHeader(context, ref eventBuffer, context.LastEventTimestamp, 0, eventID, EventManifest.CallstackPayloadLengthFieldSize, maxPayloadLength + index, out payloadLengthFieldOffset);
+                if (emitted)
+                {
+                    header.CopyTo(eventBuffer.Data.AsSpan(eventBuffer.Index));
+                    eventBuffer.Index += header.Length;
+                    CallstackData(ref eventBuffer, rentedArray, index);
+                    Serializer.WriteAsyncEventPayloadLength(ref eventBuffer, eventID, EventManifest.CallstackPayloadLengthFieldSize, payloadLengthFieldOffset);
+                }
+
+                ArrayPool<byte>.Shared.Return(rentedArray);
+                return emitted;
             }
 
             private static int CallstackHeader(ref EventBuffer eventBuffer, AsyncEventID eventID, ulong parentDispatcherId, ulong dispatcherId, byte continuationIndex, byte callstackFrameCount)

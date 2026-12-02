@@ -2,6 +2,8 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics.Tracing;
 using System.Linq;
 using System.Reflection;
@@ -16,6 +18,880 @@ namespace System.Threading.Tasks.Tests
     // loop, unlike StateMachine which uses the AsyncStateMachineBox dispatcher wrapper.
     public partial class AsyncProfilerTests
     {
+        [RuntimeAsyncMethodGeneration(true)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task RuntimeAsync_SampleDeep(int depth, Task gate, ManualResetEventSlim block, CountdownEvent entered)
+        {
+            if (depth == 0)
+            {
+                await RuntimeAsync_SampleLeaf(gate, block, entered, null).ConfigureAwait(false);
+            }
+            else
+            {
+                await RuntimeAsync_SampleDeep(depth - 1, gate, block, entered).ConfigureAwait(false);
+            }
+        }
+
+        [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsNotMonoRuntime))]
+        public Task RuntimeAsync_CallstackSample_LongCallstack() => CallstackSample_LongCallstack();
+
+        // Full-depth callstacks on enough threads to exceed the initial sampling capacity.
+        [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsNotMonoRuntime))]
+        public Task RuntimeAsync_CallstackSample_LongCallstacksExceedInitialCapacity() =>
+            CallstackSample_LongCallstack(workerCount: 20);
+
+        private async Task CallstackSample_LongCallstack(int depth = 300, int workerCount = 1)
+        {
+            using var block = new ManualResetEventSlim();
+            using var entered = new CountdownEvent(workerCount);
+            var tasks = new List<Task>();
+            var workers = new List<Thread>();
+            var threadIds = new ulong[workerCount];
+            for (int i = 0; i < workerCount; i++)
+            {
+                var gate = new TaskCompletionSource();
+                tasks.Add(RuntimeAsync_SampleDeep(depth, gate.Task, block, entered));
+                int workerIndex = i;
+                var worker = new Thread(() =>
+                {
+                    threadIds[workerIndex] = GetCurrentOSThreadId();
+                    gate.SetResult();
+                })
+                { IsBackground = true };
+                workers.Add(worker);
+                worker.Start();
+            }
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
+
+                using var listener = new TestEventListener();
+                var sampled = new CollectedEvents();
+                var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                await listener.RunWithCallbackAsync(evt =>
+                {
+                    sampled.Events.Enqueue(evt);
+                    ParsedEventStream stream = ParseAllEvents(sampled);
+                    if (threadIds.All(threadId => stream.All.Any(e => e.Sampled is { } snapshot && snapshot.TargetThreadId == threadId &&
+                        stream.SampledStates.Lookup(threadId, snapshot.SamplingId) is not null)))
+                    {
+                        received.TrySetResult();
+                    }
+                }, async () =>
+                {
+                    listener.AddSource(AsyncProfilerEventSourceName, EventLevel.Informational, AllRuntimeAsyncKeywords);
+                    await received.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                });
+                ParsedEventStream stream = ParseAllEvents(sampled);
+                foreach (ulong threadId in threadIds)
+                {
+                    SampledCallstack first = stream.All.First(evt => evt.Sampled?.TargetThreadId == threadId).Sampled!;
+                    Assert.Single(stream.All.Where(evt => evt.Sampled is { } sample &&
+                        sample.TargetThreadId == threadId && sample.SamplingId == first.SamplingId));
+                    SampledCallstack chain = Assert.Single(stream.SampledStates.Lookup(threadId, first.SamplingId)!);
+                    int expectedFrameCount = Math.Min(byte.MaxValue, depth + 1);
+                    Assert.InRange(chain.Frames.Count, 2, expectedFrameCount);
+                    if (stream.MetadataEvents[0].EventBufferSize >= 4096)
+                    {
+                        Assert.Equal(expectedFrameCount, chain.Frames.Count);
+                    }
+                    Assert.Equal(AsyncCallstackType.Runtime, chain.CallstackType);
+                    Assert.Equal(chain.Frames.Count, chain.Frames.Count(frame =>
+                        GetMethodNameFromMethodId(chain.CallstackType, frame.MethodId) == nameof(RuntimeAsync_SampleDeep)));
+                }
+            }
+            finally
+            {
+                block.Set();
+                foreach (Thread worker in workers)
+                {
+                    Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+                }
+                await Task.WhenAll(tasks);
+            }
+        }
+
+        [RuntimeAsyncMethodGeneration(true)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task RuntimeAsync_SampleOuter(Task gate, ManualResetEventSlim block, CountdownEvent entered, TaskCompletionSource? nestedGate = null)
+        {
+            await RuntimeAsync_SampleMiddle(gate, block, entered, nestedGate).ConfigureAwait(false);
+        }
+
+        [RuntimeAsyncMethodGeneration(true)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task RuntimeAsync_SampleMiddle(Task gate, ManualResetEventSlim block, CountdownEvent entered, TaskCompletionSource? nestedGate)
+        {
+            await RuntimeAsync_SampleLeaf(gate, block, entered, nestedGate).ConfigureAwait(false);
+        }
+
+        [RuntimeAsyncMethodGeneration(true)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task RuntimeAsync_SampleLeaf(Task gate, ManualResetEventSlim block, CountdownEvent entered, TaskCompletionSource? nestedGate)
+        {
+            await RuntimeAsync_SamplePrefix(gate).ConfigureAwait(false);
+            if (nestedGate is null)
+            {
+                entered.Signal();
+            }
+            else
+            {
+                nestedGate.SetResult();
+            }
+            block.Wait();
+        }
+
+        [RuntimeAsyncMethodGeneration(true)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task RuntimeAsync_SamplePrefix(Task gate)
+        {
+            await gate.ConfigureAwait(false);
+        }
+
+        [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsNotMonoRuntime))]
+        public Task RuntimeAsync_CallstackSample_RequestingThread() => CallstackSample_RequestingThread();
+
+        [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsNotMonoRuntime))]
+        [DynamicDependency("Log", "System.Runtime.CompilerServices.AsyncProfilerEventSource", "System.Private.CoreLib")]
+        public void RuntimeAsync_CallstackSample_DisabledDoesNotWaitForSamplingLock()
+        {
+            var source = (EventSource)GetCoreLibType("System.Runtime.CompilerServices.AsyncProfilerEventSource")
+                .GetField("Log")!.GetValue(null)!;
+            Assert.False(source.IsEnabled(EventLevel.Informational, AllKeywords));
+            var samplingLock = GetAsyncCallstackSamplingLock();
+            using var completed = new ManualResetEventSlim();
+            Exception? error = null;
+            var worker = new Thread(() =>
+            {
+                try
+                {
+                    SampleAsyncCallstacks();
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+                finally
+                {
+                    completed.Set();
+                }
+            })
+            { IsBackground = true };
+            try
+            {
+                using (samplingLock.EnterScope())
+                {
+                    worker.Start();
+                    Assert.True(completed.Wait(TimeSpan.FromSeconds(10)));
+                }
+            }
+            finally
+            {
+                Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+            }
+            Assert.Null(error);
+        }
+
+        [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsCoreClrJitRuntime))]
+        public void RuntimeAsync_CallstackSample_DoesNotRetainThreadContext()
+        {
+            Type profiler = GetCoreLibType("System.Runtime.CompilerServices.AsyncProfiler");
+            Type contextType = GetCoreLibNestedType(profiler.FullName!, "AsyncThreadContext");
+            FieldInfo currentContext = contextType.GetField("t_asyncThreadContext", BindingFlags.Static | BindingFlags.NonPublic)!;
+            using var listener = CreateListener(AllRuntimeAsyncKeywords);
+            var sampled = new CollectedEvents();
+            Exception? error = null;
+            ulong workerId = 0;
+            var worker = new Thread(() =>
+            {
+                try
+                {
+                    workerId = GetCurrentOSThreadId();
+                    Assert.Null(currentContext.GetValue(null));
+                    SampleAsyncCallstacks();
+                    Assert.Null(currentContext.GetValue(null));
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+            })
+            { IsBackground = true };
+            listener.RunWithCallback(sampled.Events.Enqueue, () =>
+            {
+                worker.Start();
+                Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+            });
+            Assert.Null(error);
+            Assert.Contains(ParseAllEvents(sampled).All,
+                evt => evt.OsThreadId == workerId && evt.EventId == AsyncEventID.AsyncProfilerMetadata);
+        }
+
+        private async Task CallstackSample_RequestingThread()
+        {
+            using var listener = CreateListener(AllKeywords);
+            var samplingLock = GetAsyncCallstackSamplingLock();
+            await RuntimeAsync_SampleRequestingThread(Sample);
+
+            void Sample()
+            {
+                ulong threadId = GetCurrentOSThreadId();
+                var sampled = new CollectedEvents();
+                using (samplingLock.EnterScope())
+                {
+                    listener.RunWithCallback(sampled.Events.Enqueue, () => SampleAsyncCallstacks());
+                }
+
+                Assert.Contains(ParseAllEvents(sampled).All, evt => evt.Sampled is { } snapshot &&
+                    snapshot.TargetThreadId == threadId && snapshot.CallstackType == AsyncCallstackType.Runtime &&
+                    snapshot.Frames.Any(frame => GetMethodNameFromMethodId(AsyncCallstackType.Runtime, frame.MethodId) == nameof(RuntimeAsync_SampleRequestingThread)));
+            }
+        }
+
+        [RuntimeAsyncMethodGeneration(true)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task RuntimeAsync_SampleRequestingThread(Action sample)
+        {
+            await Task.Yield();
+            sample();
+        }
+
+        [ConditionalTheory(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsNotMonoRuntime))]
+        [InlineData(1, false, 0, false, false, AllRuntimeAsyncKeywords, false)]
+        [InlineData(2, true, 1, false, false, AllRuntimeAsyncKeywords, false)]
+        [InlineData(1, false, 40, true, true, AllRuntimeAsyncKeywords, false)]
+        [InlineData(26, false, 40, false, false, AllRuntimeAsyncKeywords, false)]
+        [InlineData(1, false, 300, false, false, AllRuntimeAsyncKeywords, false)]
+        [InlineData(1, false, 0, false, false, ResumeStateMachineAsyncContextKeyword, false)]
+        [InlineData(1, false, 0, false, false, EventKeywords.None, false)]
+        [InlineData(1, true, 0, false, true, AllRuntimeAsyncKeywords, true)]
+        public async Task RuntimeAsync_CallstackSample_OnEnable(int workerCount, bool compact, int nested, bool instrumented,
+            bool compactDuringPublication, EventKeywords keywords, bool preassignId)
+        {
+            using var initialListener = instrumented ? CreateListener(AllRuntimeAsyncKeywords) : null;
+            var samplingLock = GetAsyncCallstackSamplingLock();
+            using var block = new ManualResetEventSlim(false);
+            using var entered = new CountdownEvent(workerCount);
+            var workers = new List<Thread>();
+            var tasks = new List<Task>();
+            var dispatchers = new List<Task[]>();
+            var threadIds = new ulong[workerCount];
+            for (int i = 0; i < workerCount; i++)
+            {
+                TaskCompletionSource[] gates = Enumerable.Range(0, nested + 1).Select(_ => new TaskCompletionSource()).ToArray();
+                Task[] workerDispatchers = new Task[gates.Length];
+                for (int dispatcher = gates.Length - 1; dispatcher >= 0; dispatcher--)
+                {
+                    Task task = RuntimeAsync_SampleOuter(gates[dispatcher].Task, block, entered,
+                        dispatcher + 1 < gates.Length ? gates[dispatcher + 1] : null);
+                    if (preassignId && dispatcher == 0)
+                    {
+                        _ = task.Id;
+                    }
+                    workerDispatchers[dispatcher] = task;
+                    tasks.Add(task);
+                }
+                dispatchers.Add(workerDispatchers);
+                int workerIndex = i;
+                // Deep nesting resumes inline only while TryEnsureSufficientExecutionStack succeeds.
+                var worker = new Thread(() =>
+                {
+                    threadIds[workerIndex] = GetCurrentOSThreadId();
+                    gates[0].SetResult();
+                }, nested > 40 ? 16 * 1024 * 1024 : 0)
+                { IsBackground = true };
+                workers.Add(worker);
+                worker.Start();
+            }
+
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
+                ulong[][] dispatcherIds = dispatchers.Select(group => group.Select(ReadAssignedTaskId).ToArray()).ToArray();
+                if (!instrumented)
+                {
+                    for (int i = 0; i < dispatcherIds.Length; i++)
+                    {
+                        Assert.Equal(preassignId, dispatcherIds[i][0] != 0);
+                        Assert.All(dispatcherIds[i].Skip(1), id => Assert.Equal(0UL, id));
+                    }
+                }
+                using var listener = new TestEventListener();
+                EventSource source = Assert.Single(EventSource.GetSources(), s => s.Name == AsyncProfilerEventSourceName);
+                var lastTimestamps = new Dictionary<ulong, ulong>();
+                for (int iteration = 0; iteration < 3; iteration++)
+                {
+                    if (compact)
+                    {
+                        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                    }
+
+                    var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var sampled = new CollectedEvents();
+                    bool compacted = false;
+                    long before = Stopwatch.GetTimestamp();
+                    Task samplingTask;
+                    // Register and enable between sample rounds, not in the middle of an older publication.
+                    using (samplingLock.EnterScope())
+                    {
+                        samplingTask = listener.RunWithCallbackAsync(e =>
+                        {
+                            sampled.Events.Enqueue(e);
+                            if (e.EventId == 1)
+                            {
+                                ParsedEventStream stream = ParseAllEvents(sampled);
+                                if (compactDuringPublication && !compacted && stream.OfType(AsyncEventID.AsyncProfilerMetadata).Any())
+                                {
+                                    compacted = true;
+                                    GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                                }
+                                if (threadIds.All(threadId => stream.All.Any(evt => evt.Sampled is { } snapshot &&
+                                    snapshot.TargetThreadId == threadId && snapshot.SampleTimestamp >= before &&
+                                    stream.SampledStates.Lookup(threadId, snapshot.SamplingId)?.Count == nested + 1)))
+                                {
+                                    received.TrySetResult();
+                                }
+                            }
+                        }, async () =>
+                        {
+                            if (iteration == 0)
+                            {
+                                listener.AddSource(AsyncProfilerEventSourceName, EventLevel.Informational, keywords);
+                            }
+                            else
+                            {
+                                listener.EnableEvents(source, EventLevel.Informational, keywords);
+                            }
+                            await received.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                            Assert.Equal(compactDuringPublication, compacted);
+                            ValidateCallstackSample(sampled, threadIds, dispatcherIds, instrumented, before, Stopwatch.GetTimestamp());
+                            for (int i = 0; i < dispatchers.Count; i++)
+                            {
+                                Assert.Equal(dispatcherIds[i], dispatchers[i].Select(ReadAssignedTaskId));
+                            }
+                            Assert.Contains(ParseAllEvents(sampled).All.TakeWhile(evt => evt.Sampled is null), evt => evt.OsThreadId != 0 &&
+                                !threadIds.Contains(evt.OsThreadId) && evt.EventId == AsyncEventID.AsyncProfilerMetadata);
+                            ForEachEventBufferPayload(sampled.Events, buffer =>
+                            {
+                                EventBufferHeader header = ParseEventBufferHeader(buffer)!.Value;
+                                if (lastTimestamps.TryGetValue(header.OsThreadId, out ulong previous))
+                                {
+                                    Assert.True(header.StartTimestamp >= previous);
+                                }
+                                lastTimestamps[header.OsThreadId] = header.EndTimestamp;
+                            });
+                        });
+                    }
+                    await samplingTask;
+                    Assert.False(block.IsSet);
+                }
+
+                // Capturing must not acknowledge the target's revision or alter its normal tracing state.
+                using var upgradeListener = CreateListener(AllRuntimeAsyncKeywords);
+                var upgraded = new CollectedEvents();
+                await upgradeListener.RunWithCallbackAsync(upgraded.Events.Enqueue, async () =>
+                {
+                    block.Set();
+                    foreach (Thread worker in workers)
+                    {
+                        Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+                    }
+                    await Task.WhenAll(tasks);
+                    SendFlushCommand();
+                });
+                if (!instrumented)
+                {
+                    ParsedEventStream stream = ParseAllEvents(upgraded);
+                    for (int i = 0; i < workerCount; i++)
+                    {
+                        Assert.Contains(stream.All, evt => evt.OsThreadId == threadIds[i] && evt.EventId == AsyncEventID.ResetAsyncThreadContext);
+                        Assert.Contains(stream.All, evt => evt.OsThreadId == threadIds[i] &&
+                            evt.EventId == AsyncEventID.ResumeRuntimeAsyncContext && evt.DispatcherId == (ulong)dispatchers[i][0].Id);
+                    }
+                }
+            }
+            finally
+            {
+                block.Set();
+                foreach (Thread worker in workers)
+                {
+                    Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+                }
+                await Task.WhenAll(tasks);
+            }
+        }
+
+        [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsNotMonoRuntime))]
+        public async Task RuntimeAsync_CallstackSample_OverlappingListeners()
+        {
+            using var early = CreateListener(AllRuntimeAsyncKeywords);
+            using var late = new TestEventListener();
+            using var block = new ManualResetEventSlim();
+            using var entered = new CountdownEvent(1);
+            var gate = new TaskCompletionSource();
+            var earlyEvents = new CollectedEvents();
+            var lateEvents = new CollectedEvents();
+            var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ulong threadId = 0;
+            Task task = Task.CompletedTask;
+            var worker = new Thread(() =>
+            {
+                threadId = GetCurrentOSThreadId();
+                gate.SetResult();
+            })
+            { IsBackground = true };
+            try
+            {
+                await early.RunWithCallbackAsync(evt => Observe(earlyEvents, evt), async () =>
+                {
+                    task = RuntimeAsync_SampleOuter(gate.Task, block, entered);
+                    worker.Start();
+                    Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
+                    await late.RunWithCallbackAsync(evt => Observe(lateEvents, evt), async () =>
+                    {
+                        EventSource source = Assert.Single(EventSource.GetSources(), s => s.Name == AsyncProfilerEventSourceName);
+                        late.AddSource(AsyncProfilerEventSourceName, EventLevel.Informational, AllRuntimeAsyncKeywords);
+                        await received.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                        late.DisableEvents(source);
+                        block.Set();
+                        Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+                        await task;
+                        SendFlushCommand();
+                    });
+                });
+                ParsedEventStream earlyStream = ParseAllEvents(earlyEvents);
+                ParsedEventStream lateStream = ParseAllEvents(lateEvents);
+                SampledCallstack second = lateStream.All.First(evt => evt.Sampled?.TargetThreadId == threadId).Sampled!;
+                // The early listener may also have received captures before the late listener was enabled.
+                SampledCallstack first = earlyStream.All.First(evt => evt.Sampled is { } snapshot &&
+                    snapshot.TargetThreadId == threadId && snapshot.SamplingId == second.SamplingId).Sampled!;
+                Assert.Equal(first.SampleTimestamp, second.SampleTimestamp);
+                Assert.Equal((ulong)task.Id, Assert.Single(earlyStream.SampledStates.Lookup(threadId, first.SamplingId)!).DispatcherId);
+                Assert.Equal((ulong)task.Id, Assert.Single(lateStream.SampledStates.Lookup(threadId, second.SamplingId)!).DispatcherId);
+                Assert.Contains(earlyStream.All, evt => evt.OsThreadId == threadId &&
+                    evt.EventId == AsyncEventID.CompleteRuntimeAsyncContext && evt.DispatcherId == (ulong)task.Id);
+            }
+            finally
+            {
+                block.Set();
+                if ((worker.ThreadState & ThreadState.Unstarted) == 0)
+                {
+                    Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+                }
+                else
+                {
+                    gate.TrySetResult();
+                }
+                await task;
+            }
+
+            void Observe(CollectedEvents events, EventWrittenEventArgs evt)
+            {
+                events.Events.Enqueue(evt);
+                SampledCallstack? snapshot = ParseAllEvents(lateEvents).All.Select(entry => entry.Sampled)
+                    .FirstOrDefault(sampled => sampled?.TargetThreadId == threadId);
+                if (snapshot is not null && HasSnapshot(earlyEvents, snapshot.SamplingId) && HasSnapshot(lateEvents, snapshot.SamplingId))
+                {
+                    received.TrySetResult();
+                }
+            }
+
+            bool HasSnapshot(CollectedEvents events, ulong samplingId)
+            {
+                ParsedEventStream stream = ParseAllEvents(events);
+                return stream.All.Any(evt => evt.Sampled is { } snapshot && snapshot.TargetThreadId == threadId && snapshot.SamplingId == samplingId &&
+                    stream.SampledStates.Lookup(threadId, snapshot.SamplingId) is not null);
+            }
+        }
+
+        [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsCoreClrJitRuntime))]
+        public void RuntimeAsync_ListenerAsyncActivityDoesNotReenterContext()
+        {
+            Type profiler = GetCoreLibType("System.Runtime.CompilerServices.AsyncProfiler");
+            RuntimeHelpers.RunClassConstructor(GetCoreLibType("System.Runtime.CompilerServices.AsyncProfilerEventSource").TypeHandle);
+            using var samplingScope = GetAsyncCallstackSamplingLock().EnterScope();
+            using var listener = CreateListener(AllRuntimeAsyncKeywords);
+            Type contextType = GetCoreLibNestedType(profiler.FullName!, "AsyncThreadContext");
+            object context = contextType.GetMethod("Get", Type.EmptyTypes)!.Invoke(null, null)!;
+            FieldInfo inUse = contextType.GetField("InUse")!;
+            ulong threadId = GetCurrentOSThreadId();
+            Task? activity = null;
+            SendFlushCommand();
+
+            // Publication invokes the listener synchronously while the current thread owns its context.
+            var sampled = new CollectedEvents();
+            listener.RunWithCallback(evt =>
+            {
+                sampled.Events.Enqueue(evt);
+                if (activity is null && evt.EventId == 1 && evt.Payload![0] is byte[] data &&
+                    ParseEventBufferHeader(data) is { } header && header.OsThreadId == threadId)
+                {
+                    activity = RuntimeAsync_SingleYield();
+                }
+            }, SampleAsyncCallstacks);
+
+            Assert.NotNull(activity);
+            activity.GetAwaiter().GetResult();
+            Assert.False((bool)inUse.GetValue(context)!);
+            Assert.Contains(ParseAllEvents(sampled).All, evt => evt.OsThreadId == threadId && evt.EventId == AsyncEventID.AsyncProfilerMetadata);
+        }
+
+        [ConditionalTheory(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsCoreClrJitRuntime))]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void RuntimeAsync_FlushToleratesReentrantCacheMutation(bool dead)
+        {
+            Type profiler = GetCoreLibType("System.Runtime.CompilerServices.AsyncProfiler");
+            RuntimeHelpers.RunClassConstructor(GetCoreLibType("System.Runtime.CompilerServices.AsyncProfilerEventSource").TypeHandle);
+            using var samplingScope = GetAsyncCallstackSamplingLock().EnterScope();
+            using var listener = CreateListener(AllRuntimeAsyncKeywords);
+            Type cache = GetCoreLibNestedType(profiler.FullName!, "AsyncThreadContextCache");
+            var cacheLock = (Lock)cache.GetProperty("CacheLock")!.GetValue(null)!;
+            MethodInfo flush = cache.GetMethod("Flush")!;
+            MethodInfo add = cache.GetMethod("Add")!;
+            Type contextType = GetCoreLibNestedType(profiler.FullName!, "AsyncThreadContext");
+            FieldInfo inUse = contextType.GetField("InUse")!;
+            FieldInfo blocked = contextType.GetField("BlockContext")!;
+            MethodInfo get = contextType.GetMethod("Get", Type.EmptyTypes)!;
+            Type resume = GetCoreLibNestedType(profiler.FullName!, "ResumeAsyncContext");
+            MethodInfo emit = resume.GetMethod("EmitEvent")!;
+            object eventId = Enum.ToObject(emit.GetParameters()[3].ParameterType, (int)AsyncEventID.ResumeRuntimeAsyncContext);
+            object extra = Activator.CreateInstance(contextType, true)!;
+
+            // Two dead contexts let a nested flush remove an entry the outer loop still indexes.
+            int count = dead ? 2 : 1;
+            var contexts = new object?[count];
+            var threadIds = new ulong[count];
+            var workers = new Thread[count];
+            using var entered = new CountdownEvent(count);
+            using var release = new ManualResetEventSlim();
+            SendFlushCommand();
+            for (int i = 0; i < count; i++)
+            {
+                int index = i;
+                workers[i] = new Thread(() =>
+                {
+                    threadIds[index] = GetCurrentOSThreadId();
+                    object context = contexts[index] = get.Invoke(null, null)!;
+                    inUse.SetValue(context, true);
+                    try
+                    {
+                        emit.Invoke(null, new object[] { context, Stopwatch.GetTimestamp(), 12345UL, eventId });
+                    }
+                    finally
+                    {
+                        inUse.SetValue(context, false);
+                    }
+                    lock (cacheLock)
+                    {
+                        // Keep periodic maintenance from flushing before the test owns the cache.
+                        blocked.SetValue(context, true);
+                    }
+                    entered.Signal();
+                    if (!dead)
+                    {
+                        release.Wait();
+                    }
+                })
+                { IsBackground = true };
+                workers[i].Start();
+            }
+
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
+                if (dead)
+                {
+                    foreach (Thread worker in workers)
+                    {
+                        Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+                    }
+                }
+
+                bool reentered = false;
+                Exception? nestedFailure = null;
+                Exception? outerFailure = null;
+                var sampled = new CollectedEvents();
+                lock (cacheLock)
+                {
+                    foreach (object? context in contexts)
+                    {
+                        blocked.SetValue(context, false);
+                    }
+                    listener.RunWithCallback(evt =>
+                    {
+                        sampled.Events.Enqueue(evt);
+                        if (!reentered && evt.EventId == 1 && evt.Payload![0] is byte[] data &&
+                            ParseEventBufferHeader(data) is { } header && Array.IndexOf(threadIds, header.OsThreadId) >= 0)
+                        {
+                            reentered = true;
+                            nestedFailure = Record.Exception(() =>
+                            {
+                                if (dead)
+                                {
+                                    flush.Invoke(null, new object[] { true });
+                                }
+                                else
+                                {
+                                    add.Invoke(null, new[] { extra });
+                                }
+                            });
+                        }
+                    }, () => outerFailure = Record.Exception(() => flush.Invoke(null, new object[] { true })));
+                }
+
+                Assert.True(reentered);
+                Assert.Null(nestedFailure);
+                Assert.Null(outerFailure);
+                foreach (ulong threadId in threadIds)
+                {
+                    ParsedEvent evt = Assert.Single(ParseAllEvents(sampled).All.Where(evt => evt.OsThreadId == threadId));
+                    Assert.Equal(12345UL, evt.DispatcherId);
+                }
+                Assert.Equal(!dead, contexts.Any(IsCached));
+                Assert.Equal(!dead, IsCached(extra));
+            }
+            finally
+            {
+                lock (cacheLock)
+                {
+                    foreach (object? context in contexts)
+                    {
+                        if (context is not null)
+                        {
+                            blocked.SetValue(context, false);
+                            inUse.SetValue(context, false);
+                        }
+                    }
+                }
+                release.Set();
+                foreach (Thread worker in workers)
+                {
+                    Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+                }
+                SendFlushCommand();
+            }
+
+            bool IsCached(object? context) => ((System.Collections.IEnumerable)cache.GetField("s_cache", BindingFlags.Static | BindingFlags.NonPublic)!
+                .GetValue(null)!).Cast<object>().Any(holder => ReferenceEquals(context, holder.GetType().GetField("Context")!.GetValue(holder)));
+        }
+
+        [ConditionalTheory(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsCoreClrJitRuntime))]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void RuntimeAsync_FlushSkipsBlockedContext(bool dead)
+        {
+            Type profiler = GetCoreLibType("System.Runtime.CompilerServices.AsyncProfiler");
+            RuntimeHelpers.RunClassConstructor(GetCoreLibType("System.Runtime.CompilerServices.AsyncProfilerEventSource").TypeHandle);
+            using var samplingScope = GetAsyncCallstackSamplingLock().EnterScope();
+            using var listener = CreateListener(AllRuntimeAsyncKeywords);
+            Type cache = GetCoreLibNestedType(profiler.FullName!, "AsyncThreadContextCache");
+            var cacheLock = (Lock)cache.GetProperty("CacheLock")!.GetValue(null)!;
+            Type contextType = GetCoreLibNestedType(profiler.FullName!, "AsyncThreadContext");
+            FieldInfo blocked = contextType.GetField("BlockContext")!;
+            FieldInfo inUse = contextType.GetField("InUse")!;
+            Type resume = GetCoreLibNestedType(profiler.FullName!, "ResumeAsyncContext");
+            MethodInfo emit = resume.GetMethod("EmitEvent")!;
+            object eventId = Enum.ToObject(emit.GetParameters()[3].ParameterType, (int)AsyncEventID.ResumeRuntimeAsyncContext);
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            object? context = null;
+            ulong threadId = 0;
+            var worker = new Thread(() =>
+            {
+                threadId = GetCurrentOSThreadId();
+                context = contextType.GetMethod("Get", Type.EmptyTypes)!.Invoke(null, null)!;
+                inUse.SetValue(context, true);
+                try
+                {
+                    emit.Invoke(null, new object[] { context, Stopwatch.GetTimestamp(), 12345UL, eventId });
+                }
+                finally
+                {
+                    inUse.SetValue(context, false);
+                }
+                lock (cacheLock)
+                {
+                    blocked.SetValue(context, true);
+                }
+                entered.Set();
+                if (!dead)
+                {
+                    release.Wait();
+                }
+            })
+            { IsBackground = true };
+            worker.Start();
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
+                if (dead)
+                {
+                    Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+                }
+                lock (cacheLock)
+                {
+                    var sampled = new CollectedEvents();
+                    listener.RunWithCallback(sampled.Events.Enqueue, SendFlushCommand);
+                    Assert.Empty(ParseAllEvents(sampled).All.Where(evt => evt.OsThreadId == threadId));
+                    Assert.True(IsCached());
+                    Assert.True((bool)blocked.GetValue(context)!);
+                    Assert.False((bool)inUse.GetValue(context)!);
+
+                    blocked.SetValue(context, false);
+                    sampled.Events.Clear();
+                    listener.RunWithCallback(sampled.Events.Enqueue, SendFlushCommand);
+                    ParsedEvent evt = Assert.Single(ParseAllEvents(sampled).All.Where(evt => evt.OsThreadId == threadId));
+                    Assert.Equal(AsyncEventID.ResumeRuntimeAsyncContext, evt.EventId);
+                    Assert.Equal(12345UL, evt.DispatcherId);
+                    Assert.False((bool)blocked.GetValue(context)!);
+                    Assert.False((bool)inUse.GetValue(context)!);
+                    Assert.Equal(!dead, IsCached());
+                }
+            }
+            finally
+            {
+                lock (cacheLock)
+                {
+                    if (context is not null)
+                    {
+                        blocked.SetValue(context, false);
+                    }
+                }
+                release.Set();
+                Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+                SendFlushCommand();
+            }
+
+            bool IsCached() => ((System.Collections.IEnumerable)cache.GetField("s_cache", BindingFlags.Static | BindingFlags.NonPublic)!
+                .GetValue(null)!).Cast<object>().Any(holder => ReferenceEquals(context, holder.GetType().GetField("Context")!.GetValue(holder)));
+        }
+
+        [ConditionalTheory(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsCoreClrJitRuntime))]
+        [InlineData(0)] // The target already has a writer.
+        [InlineData(1)] // Another operation owns the target gate.
+        public async Task RuntimeAsync_CallstackSample_DoesNotTouchTarget(int state)
+        {
+            using var initialListener = CreateListener(AllRuntimeAsyncKeywords);
+            Type profiler = GetCoreLibType("System.Runtime.CompilerServices.AsyncProfiler");
+            Type contextType = GetCoreLibNestedType(profiler.FullName!, "AsyncThreadContext");
+            Type cache = GetCoreLibNestedType(profiler.FullName!, "AsyncThreadContextCache");
+            var cacheLock = (Lock)cache.GetProperty("CacheLock")!.GetValue(null)!;
+            FieldInfo inUse = contextType.GetField("InUse")!;
+            FieldInfo blocked = contextType.GetField("BlockContext")!;
+            using var block = new ManualResetEventSlim(false);
+            using var entered = new CountdownEvent(1);
+            var gate = new TaskCompletionSource();
+            Task task = RuntimeAsync_SampleOuter(gate.Task, block, entered);
+            ulong threadId = 0;
+            object? context = null;
+            var worker = new Thread(() =>
+            {
+                context = contextType.GetMethod("Get", Type.EmptyTypes)!.Invoke(null, null)!;
+                threadId = GetCurrentOSThreadId();
+                gate.SetResult();
+            })
+            { IsBackground = true };
+            worker.Start();
+
+            try
+            {
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
+                using var samplingScope = GetAsyncCallstackSamplingLock().EnterScope();
+                using var listener = CreateListener(AllRuntimeAsyncKeywords);
+                Assert.NotNull(context);
+                SendFlushCommand();
+                object revision = contextType.GetField("ConfigRevision")!.GetValue(context)!;
+                lock (cacheLock)
+                {
+                    inUse.SetValue(context, state == 0);
+                    blocked.SetValue(context, state == 1);
+                }
+                var sampled = new CollectedEvents();
+                listener.RunWithCallback(sampled.Events.Enqueue, () => SampleAsyncCallstacks());
+                ParsedEventStream stream = ParseAllEvents(sampled);
+                Assert.Contains(stream.All, evt => evt.Sampled?.TargetThreadId == threadId);
+                Assert.DoesNotContain(stream.All, evt => evt.OsThreadId == threadId);
+                Assert.Equal(revision, contextType.GetField("ConfigRevision")!.GetValue(context));
+                Assert.Equal(state == 1, (bool)blocked.GetValue(context)!);
+                Assert.Equal(state == 0, (bool)inUse.GetValue(context)!);
+            }
+            finally
+            {
+                lock (cacheLock)
+                {
+                    inUse.SetValue(context, false);
+                    blocked.SetValue(context, false);
+                }
+                block.Set();
+                Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+                await task;
+            }
+        }
+
+        [DynamicDependency("s_asyncCallstackSamplingLock", "System.Runtime.CompilerServices.AsyncProfiler", "System.Private.CoreLib")]
+        private static Lock GetAsyncCallstackSamplingLock() =>
+            (Lock)GetCoreLibType("System.Runtime.CompilerServices.AsyncProfiler")
+                .GetField("s_asyncCallstackSamplingLock", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+
+        [DynamicDependency("SampleAsyncCallstacks", "System.Runtime.CompilerServices.AsyncProfiler", "System.Private.CoreLib")]
+        private static void SampleAsyncCallstacks()
+        {
+            Type profiler = GetCoreLibType("System.Runtime.CompilerServices.AsyncProfiler");
+            profiler.GetMethod("SampleAsyncCallstacks", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, null);
+        }
+
+        private static ulong ReadAssignedTaskId(Task task) =>
+            unchecked((ulong)(int)typeof(Task).GetField("m_taskId", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(task)!);
+
+        private static void ValidateCallstackSample(CollectedEvents sampled, ulong[] threadIds, ulong[][] dispatcherIds, bool instrumented, long before, long after)
+        {
+            ForEachEventBufferPayload(sampled.Events, buffer =>
+            {
+                EventBufferHeader header = ParseEventBufferHeader(buffer)!.Value;
+                Assert.DoesNotContain(header.OsThreadId, threadIds);
+                Assert.NotEqual(0u, header.AsyncThreadContextId);
+                Assert.Equal((uint)buffer.Length, header.TotalSize);
+            });
+
+            ParsedEventStream stream = ParseAllEvents(sampled);
+            for (int i = 0; i < threadIds.Length; i++)
+            {
+                ParsedEvent[] events = stream.All.Where(evt => evt.Sampled?.TargetThreadId == threadIds[i] &&
+                    evt.Sampled.SampleTimestamp >= before).GroupBy(evt => evt.Sampled!.SamplingId).First().ToArray();
+                Assert.NotEmpty(events);
+                long timestamp = events[0].Sampled!.SampleTimestamp;
+                Assert.InRange(timestamp, before, after);
+                Assert.All(events, evt =>
+                {
+                    Assert.InRange(evt.Timestamp, timestamp, after);
+                    Assert.Equal(timestamp, evt.Sampled!.SampleTimestamp);
+                });
+                IReadOnlyList<SampledCallstack> chain = stream.SampledStates.Lookup(threadIds[i], events[0].Sampled!.SamplingId)!;
+                Assert.NotNull(chain);
+                Assert.Equal(dispatcherIds[i].Length, chain.Count);
+                for (int dispatcher = 0; dispatcher < dispatcherIds[i].Length; dispatcher++)
+                {
+                    SampledCallstack callstack = chain[dispatcher];
+                    Assert.Equal(dispatcherIds[i][dispatcher], callstack.DispatcherId);
+                    Assert.Equal(instrumented ? (byte)2 : (byte)0, callstack.ContinuationIndex);
+                    var names = callstack.Frames.Select(frame => GetMethodNameFromMethodId(AsyncCallstackType.Runtime, frame.MethodId)).ToList();
+                    Assert.True(names.IndexOf(nameof(RuntimeAsync_SampleMiddle)) < names.IndexOf(nameof(RuntimeAsync_SampleOuter)));
+                    Assert.Contains(nameof(RuntimeAsync_SampleMiddle), names);
+                    Assert.Contains(nameof(RuntimeAsync_SampleOuter), names);
+                    if (instrumented)
+                    {
+                        Assert.Contains(nameof(RuntimeAsync_SampleLeaf), names);
+                    }
+                    else
+                    {
+                        Assert.DoesNotContain(nameof(RuntimeAsync_SampleLeaf), names);
+                    }
+                }
+            }
+        }
+
         [RuntimeAsyncMethodGeneration(true)]
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static async Task RuntimeAsync_SingleYield()
@@ -1277,7 +2153,7 @@ namespace System.Threading.Tasks.Tests
         public async Task RuntimeAsync_KeywordGatekeeping(long keywordValue, AsyncEventID[] allowedEventIds)
         {
             EventKeywords kw = (EventKeywords)keywordValue;
-            var allowed = new HashSet<AsyncEventID>(allowedEventIds);
+            var allowed = new HashSet<AsyncEventID>(allowedEventIds) { AsyncEventID.SampledAsyncCallstack };
 
             // Run a scenario that exercises all event types: resume, suspend,
             // complete, method events, callstacks, and exception unwinds.
@@ -1330,6 +2206,10 @@ namespace System.Threading.Tasks.Tests
         public void RuntimeAsync_MetadataEventEmittedOnceAcrossThreads()
         {
             const int threadCount = 8;
+
+            Type profiler = GetCoreLibType("System.Runtime.CompilerServices.AsyncProfiler");
+            RuntimeHelpers.RunClassConstructor(GetCoreLibType("System.Runtime.CompilerServices.AsyncProfilerEventSource").TypeHandle);
+            using var samplingScope = GetAsyncCallstackSamplingLock().EnterScope();
 
             var events = CollectEvents(AllRuntimeAsyncKeywords, () =>
             {

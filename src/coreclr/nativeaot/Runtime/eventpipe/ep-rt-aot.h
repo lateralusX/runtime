@@ -55,6 +55,7 @@
 #define STRINGIFY(s) _TEXT(s)
 
 extern void ep_rt_aot_thread_exited (void);
+extern void ep_rt_aot_sample_profiler_sample_threads (void (*callback)(void *), void *context);
 
 // The NativeAOT ALIGN_UP is defined in a tangled manner that generates linker errors if
 // it is used here; instead, define a version tailored to the existing usage in the shared

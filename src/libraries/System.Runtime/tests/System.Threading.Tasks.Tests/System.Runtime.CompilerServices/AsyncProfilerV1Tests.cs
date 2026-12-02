@@ -1286,7 +1286,7 @@ namespace System.Threading.Tasks.Tests
         public void StateMachineAsync_KeywordGatekeeping(long keywordValue, AsyncEventID[] allowedEventIds)
         {
             EventKeywords kw = (EventKeywords)keywordValue;
-            var allowed = new HashSet<AsyncEventID>(allowedEventIds);
+            var allowed = new HashSet<AsyncEventID>(allowedEventIds) { AsyncEventID.SampledAsyncCallstack };
 
             var events = CollectEvents(kw, () =>
             {

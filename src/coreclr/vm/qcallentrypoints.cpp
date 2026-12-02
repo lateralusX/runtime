@@ -503,6 +503,7 @@ static const Entry s_QCall[] =
     DllImportEntry(NativeRuntimeEventSource_LogWaitHandleWaitStop)
     DllImportEntry(EventPipeInternal_Enable)
     DllImportEntry(EventPipeInternal_Disable)
+    DllImportEntry(EventPipeInternal_SampleAsyncCallstacks)
     DllImportEntry(EventPipeInternal_GetSessionInfo)
     DllImportEntry(EventPipeInternal_CreateProvider)
     DllImportEntry(EventPipeInternal_DefineEvent)
