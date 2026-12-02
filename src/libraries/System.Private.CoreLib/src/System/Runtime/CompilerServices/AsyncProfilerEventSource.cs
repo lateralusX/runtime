@@ -34,6 +34,8 @@ namespace System.Runtime.CompilerServices
             public const EventKeywords ResumeStateMachineAsyncCallstack = (EventKeywords)0x8000;
             public const EventKeywords ResumeStateMachineAsyncMethod = (EventKeywords)0x10000;
             public const EventKeywords CompleteStateMachineAsyncMethod = (EventKeywords)0x20000;
+            public const EventKeywords SampledRuntimeAsyncCallstack = (EventKeywords)0x40000;
+            public const EventKeywords SampledStateMachineAsyncCallstack = (EventKeywords)0x80000;
         }
 
         public const EventKeywords AsyncEventKeywords =
@@ -54,7 +56,9 @@ namespace System.Runtime.CompilerServices
             Keywords.UnwindStateMachineAsyncException |
             Keywords.ResumeStateMachineAsyncCallstack |
             Keywords.ResumeStateMachineAsyncMethod |
-            Keywords.CompleteStateMachineAsyncMethod;
+            Keywords.CompleteStateMachineAsyncMethod |
+            Keywords.SampledRuntimeAsyncCallstack |
+            Keywords.SampledStateMachineAsyncCallstack;
 
 
         public const int FlushCommand = 1;
@@ -122,6 +126,12 @@ namespace System.Runtime.CompilerServices
             }
 
             AsyncProfiler.Config.Update(m_level, keywords);
+
+            // A detaching session needs no snapshot, remaining sessions already got one when they attached.
+            if (command.Command != EventCommand.Disable)
+            {
+                AsyncProfiler.RequestAsyncCallstackSampling();
+            }
         }
     }
 }

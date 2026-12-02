@@ -646,6 +646,12 @@ HRESULT CorHost2::CreateAppDomainWithManager(
 
     m_fAppDomainCreated = TRUE;
 
+    {
+        GCX_COOP();
+        UnmanagedCallersOnlyCaller initAsyncStackWalker(METHOD__ASYNC_STACK_WALKER__INITIALIZE);
+        initAsyncStackWalker.InvokeThrowing();
+    }
+
 #ifdef FEATURE_PERFTRACING
     // Initialize default event sources
     {

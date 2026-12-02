@@ -685,6 +685,12 @@ DEFINE_METHOD(RUNTIME_ASYNC_AWAIT_STATE, POP,                 Pop,  NoSig)
 
 DEFINE_CLASS(RUNTIME_ASYNC_STACK_STATE,  CompilerServices,    AsyncHelpers+RuntimeAsyncStackState)
 
+DEFINE_CLASS(ASYNC_DISPATCHER_INFO, CompilerServices, AsyncDispatcherInfo)
+DEFINE_FIELD(ASYNC_DISPATCHER_INFO, CURRENT, t_current)
+
+DEFINE_CLASS(ASYNC_STACK_WALKER, CompilerServices, AsyncStackWalker)
+DEFINE_METHOD(ASYNC_STACK_WALKER, INITIALIZE, Initialize, SM_PtrException_RetVoid)
+
 DEFINE_CLASS_U(CompilerServices, Continuation,          ContinuationObject)
 DEFINE_FIELD_U(Next,             ContinuationObject,    Next)
 DEFINE_FIELD_U(ResumeInfo,       ContinuationObject,    ResumeInfo)
