@@ -3525,5 +3525,201 @@ namespace System.Threading.Tasks.Tests
                 AssertMethodImplementationFlags(method, MethodImplAttributes.NoInlining, key);
             }
         }
+
+        [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsStateMachineAsyncAndThreadingSupported), nameof(IsCoreClrJitRuntime))]
+        public Task StateMachineAsync_CallstackSample_LongCallstack() => CallstackSample_LongCallstack(stateMachine: true);
+
+        [ConditionalTheory(typeof(AsyncProfilerTests), nameof(IsStateMachineAsyncAndThreadingSupported), nameof(IsCoreClrJitRuntime))]
+        [InlineData(1)]
+        [InlineData(80)]
+        public Task StateMachineAsync_CallstackSample_ManyStateMachineTypes(int depth) =>
+            CallstackSample_LongCallstack(stateMachine: true, depth, distinctTypes: true);
+
+        private sealed class StateMachineAsyncSampleType<T> { }
+
+        [RuntimeAsyncMethodGeneration(false)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task StateMachineAsync_SampleDistinct<TFirst, TSecond>(int depth, Task gate, ManualResetEventSlim block, CountdownEvent entered)
+        {
+            if (depth == 0)
+            {
+                await StateMachineAsync_SampleLeaf(gate, block, entered, null).ConfigureAwait(false);
+            }
+            else
+            {
+                // Avoid unbounded static generic expansion when NativeAOT compiles this JIT-only test.
+                MethodInfo next = typeof(AsyncProfilerTests)
+                    .GetMethod(nameof(StateMachineAsync_SampleDistinct), BindingFlags.Static | BindingFlags.NonPublic)!
+                    .MakeGenericMethod(typeof(TSecond), typeof(StateMachineAsyncSampleType<TFirst>));
+                await ((Task)next.Invoke(null, new object[] { depth - 1, gate, block, entered })!).ConfigureAwait(false);
+            }
+        }
+
+        [RuntimeAsyncMethodGeneration(false)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task StateMachineAsync_SampleDeep(int depth, Task gate, ManualResetEventSlim block, CountdownEvent entered)
+        {
+            if (depth == 0)
+            {
+                await StateMachineAsync_SampleLeaf(gate, block, entered, null).ConfigureAwait(false);
+            }
+            else
+            {
+                await StateMachineAsync_SampleDeep(depth - 1, gate, block, entered).ConfigureAwait(false);
+            }
+        }
+
+        [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsStateMachineAsyncAndThreadingSupported), nameof(IsCoreClrJitRuntime))]
+        public Task StateMachineAsync_CallstackSample_RequestingThread() => CallstackSample_RequestingThread(stateMachine: true);
+
+        [RuntimeAsyncMethodGeneration(false)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task StateMachineAsync_SampleRequestingThread(Action sample)
+        {
+            await Task.Yield();
+            sample();
+        }
+
+        [ConditionalTheory(typeof(AsyncProfilerTests), nameof(IsStateMachineAsyncAndRuntimeAsyncAndThreadingSupported), nameof(IsCoreClrJitRuntime))]
+        [InlineData(0, false)]
+        [InlineData(3, false)]
+        [InlineData(4, false)]
+        [InlineData(3, true)]
+        public async Task StateMachineAsync_CallstackSample_MixedSegments(int pattern, bool pooled)
+        {
+            AsyncCallstackType v1 = AsyncCallstackType.StateMachine;
+            AsyncCallstackType v2 = AsyncCallstackType.Runtime;
+            AsyncCallstackType[] kinds = pattern switch
+            {
+                0 => [v1],
+                1 => [v1, v2],
+                2 => [v2, v1],
+                3 => [v1, v2, v1],
+                4 => [v2, v1, v2],
+                _ => [v1, v1, v1],
+            };
+            using var early = CreateListener(AllKeywords);
+            using var listener = new TestEventListener();
+            using var block = new ManualResetEventSlim(false);
+            using var entered = new CountdownEvent(1);
+            TaskCompletionSource[] gates = kinds.Select(_ => new TaskCompletionSource()).ToArray();
+            Task[] tasks = new Task[kinds.Length];
+            for (int i = kinds.Length - 1; i >= 0; i--)
+            {
+                TaskCompletionSource? next = i + 1 < kinds.Length ? gates[i + 1] : null;
+                tasks[i] = kinds[i] == v1
+                    ? StateMachineAsync_SampleSegment(gates[i].Task, block, entered, next, pooled)
+                    : RuntimeAsync_SampleOuter(gates[i].Task, block, entered, next);
+            }
+            ulong threadId = 0;
+            var worker = new Thread(() =>
+            {
+                threadId = GetCurrentOSThreadId();
+                gates[0].SetResult();
+            })
+            { IsBackground = true };
+            var ordinary = new CollectedEvents();
+            var sampled = new CollectedEvents();
+            var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                await early.RunWithCallbackAsync(ordinary.Events.Enqueue, async () =>
+                {
+                    worker.Start();
+                    Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
+                    SendFlushCommand();
+                    GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                    await listener.RunWithCallbackAsync(evt =>
+                    {
+                        sampled.Events.Enqueue(evt);
+                        ParsedEventStream stream = ParseAllEvents(sampled);
+                        if (stream.All.Any(e => e.Sampled is { } snapshot && snapshot.TargetThreadId == threadId &&
+                            stream.SampledStates.Lookup(threadId, snapshot.SamplingId)?.Count == kinds.Length))
+                        {
+                            received.TrySetResult();
+                        }
+                    }, async () =>
+                    {
+                        listener.AddSource(AsyncProfilerEventSourceName, EventLevel.Informational, AllKeywords);
+                        await received.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                    });
+                });
+                ParsedEventStream stream = ParseAllEvents(sampled);
+                SampledCallstack first = stream.All.First(evt => evt.Sampled?.TargetThreadId == threadId).Sampled!;
+                IReadOnlyList<SampledCallstack> chain = stream.SampledStates.Lookup(threadId, first.SamplingId)!;
+                Assert.Equal(kinds, chain.Select(part => part.CallstackType));
+                ParsedEventStream ordinaryStream = ParseAllEvents(ordinary);
+                ulong[] resumedIds = ordinaryStream.All.Where(evt => evt.OsThreadId == threadId &&
+                    evt.Timestamp < first.SampleTimestamp &&
+                    evt.EventId is AsyncEventID.ResumeStateMachineAsyncContext or AsyncEventID.ResumeRuntimeAsyncContext)
+                    .Select(evt => evt.DispatcherId).Distinct().ToArray();
+                Assert.Equal(resumedIds, chain.Select(part => part.DispatcherId));
+                foreach (SampledCallstack segment in chain)
+                {
+                    string leaf = segment.CallstackType == v2 ? nameof(RuntimeAsync_SampleLeaf) :
+                        pooled ? nameof(StateMachineAsync_SamplePooledLeaf) : nameof(StateMachineAsync_SampleLeaf);
+                    Assert.Contains(segment.Frames, frame =>
+                        GetMethodNameFromMethodId(segment.CallstackType, frame.MethodId) == leaf);
+                    if (segment.CallstackType == v1)
+                    {
+                        Assert.Contains(segment.Frames, frame => frame.State == -1);
+                        ParsedEvent resumed = ordinaryStream.All.Last(evt => evt.DispatcherId == segment.DispatcherId &&
+                            evt.Timestamp < first.SampleTimestamp && evt.EventId == AsyncEventID.ResumeStateMachineAsyncCallstack);
+                        Assert.Equal(resumed.Frames.Select(frame => GetMethodNameFromMethodId(v1, frame.MethodId)),
+                            segment.Frames.Select(frame => GetMethodNameFromMethodId(v1, frame.MethodId)));
+                        Assert.Equal(resumed.Frames.Skip(1).Select(frame => frame.State), segment.Frames.Skip(1).Select(frame => frame.State));
+                    }
+                }
+                Assert.False(block.IsSet);
+            }
+            finally
+            {
+                block.Set();
+                if ((worker.ThreadState & ThreadState.Unstarted) == 0)
+                    Assert.True(worker.Join(TimeSpan.FromSeconds(30)));
+                else
+                    gates[0].TrySetResult();
+                await Task.WhenAll(tasks);
+            }
+        }
+
+        [RuntimeAsyncMethodGeneration(false)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task StateMachineAsync_SampleSegment(Task gate, ManualResetEventSlim block, CountdownEvent entered, TaskCompletionSource? nestedGate, bool pooled)
+        {
+            if (pooled)
+            {
+                await StateMachineAsync_SamplePooledLeaf(gate, block, entered, nestedGate);
+            }
+            else
+            {
+                await StateMachineAsync_SampleLeaf(gate, block, entered, nestedGate);
+            }
+        }
+
+        [RuntimeAsyncMethodGeneration(false)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task StateMachineAsync_SampleLeaf(Task gate, ManualResetEventSlim block, CountdownEvent entered, TaskCompletionSource? nestedGate)
+        {
+            await gate.ConfigureAwait(false);
+            if (nestedGate is null)
+                entered.Signal();
+            else
+                nestedGate.SetResult();
+            block.Wait();
+        }
+
+        [RuntimeAsyncMethodGeneration(false)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private static async ValueTask StateMachineAsync_SamplePooledLeaf(Task gate, ManualResetEventSlim block, CountdownEvent entered, TaskCompletionSource? nestedGate)
+        {
+            await gate.ConfigureAwait(false);
+            if (nestedGate is null)
+                entered.Signal();
+            else
+                nestedGate.SetResult();
+            block.Wait();
+        }
     }
 }

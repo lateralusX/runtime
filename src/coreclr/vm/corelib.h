@@ -340,6 +340,7 @@ DEFINE_CLASS(TASK_1, Tasks, Task`1)
 DEFINE_CLASS(TASK, Tasks, Task)
 DEFINE_METHOD(TASK, FROM_RESULT_T, FromResult, GM_T_RetTaskOfT)
 DEFINE_METHOD(TASK, GET_COMPLETED_TASK, get_CompletedTask, SM_RetTask)
+DEFINE_FIELD(TASK, CONTINUATION_OBJECT, m_continuationObject)
 
 DEFINE_CLASS(TYPE_HANDLE,           System,                 RuntimeTypeHandle)
 DEFINE_CLASS(RT_TYPE_HANDLE,        System,                 RuntimeTypeHandle)
@@ -687,6 +688,22 @@ DEFINE_CLASS(RUNTIME_ASYNC_STACK_STATE,  CompilerServices,    AsyncHelpers+Runti
 
 DEFINE_CLASS(ASYNC_DISPATCHER_INFO, CompilerServices, AsyncDispatcherInfo)
 DEFINE_FIELD(ASYNC_DISPATCHER_INFO, CURRENT, t_current)
+DEFINE_CLASS(ASYNC_STATE_MACHINE_DISPATCHER_INFO, CompilerServices, AsyncStateMachineDispatcherInfo)
+DEFINE_FIELD(ASYNC_STATE_MACHINE_DISPATCHER_INFO, CURRENT, t_current)
+DEFINE_FIELD(ASYNC_STATE_MACHINE_DISPATCHER_INFO, NEXT, Next)
+DEFINE_FIELD(ASYNC_STATE_MACHINE_DISPATCHER_INFO, DISPATCHER, Dispatcher)
+DEFINE_FIELD(ASYNC_STATE_MACHINE_DISPATCHER_INFO, ASYNC_PROFILER_INFO, AsyncProfilerInfo)
+
+DEFINE_CLASS(ASYNC_PROFILER_INFO, CompilerServices, AsyncProfiler+Info)
+DEFINE_FIELD(ASYNC_PROFILER_INFO, DISPATCHER_ID, DispatcherId)
+DEFINE_FIELD(ASYNC_PROFILER_INFO, CURRENT_CONTINUATION, CurrentContinuation)
+
+DEFINE_CLASS(ACTION, System, Action)
+DEFINE_CLASS(ASYNC_STATE_MACHINE_DISPATCHER, CompilerServices, AsyncStateMachineDispatcher)
+DEFINE_CLASS(CONTINUATION_WRAPPER, CompilerServices, AsyncMethodBuilderCore+ContinuationWrapper)
+DEFINE_FIELD(CONTINUATION_WRAPPER, CONTINUATION, _continuation)
+DEFINE_CLASS(ASYNC_STATE_MACHINE_BOX, CompilerServices, AsyncTaskMethodBuilder`1+AsyncStateMachineBox`1)
+DEFINE_CLASS(POOLING_STATE_MACHINE_BOX, CompilerServices, PoolingAsyncValueTaskMethodBuilder`1+StateMachineBox`1)
 
 DEFINE_CLASS_U(CompilerServices, Continuation,          ContinuationObject)
 DEFINE_FIELD_U(Next,             ContinuationObject,    Next)

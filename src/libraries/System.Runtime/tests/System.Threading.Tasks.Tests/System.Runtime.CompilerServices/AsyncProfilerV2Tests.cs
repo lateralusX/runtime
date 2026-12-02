@@ -33,15 +33,16 @@ namespace System.Threading.Tasks.Tests
         }
 
         [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsNotMonoRuntime))]
-        public Task RuntimeAsync_CallstackSample_LongCallstack() => CallstackSample_LongCallstack();
+        public Task RuntimeAsync_CallstackSample_LongCallstack() => CallstackSample_LongCallstack(stateMachine: false);
 
         // Full-depth callstacks on enough threads to exceed the initial sampling capacity.
         [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsNotMonoRuntime))]
         public Task RuntimeAsync_CallstackSample_LongCallstacksExceedInitialCapacity() =>
-            CallstackSample_LongCallstack(workerCount: 20);
+            CallstackSample_LongCallstack(stateMachine: false, workerCount: 20);
 
-        private async Task CallstackSample_LongCallstack(int depth = 300, int workerCount = 1)
+        private async Task CallstackSample_LongCallstack(bool stateMachine, int depth = 300, bool distinctTypes = false, int workerCount = 1)
         {
+            using var initialListener = stateMachine ? CreateListener(AllKeywords) : null;
             using var block = new ManualResetEventSlim();
             using var entered = new CountdownEvent(workerCount);
             var tasks = new List<Task>();
@@ -50,7 +51,11 @@ namespace System.Threading.Tasks.Tests
             for (int i = 0; i < workerCount; i++)
             {
                 var gate = new TaskCompletionSource();
-                tasks.Add(RuntimeAsync_SampleDeep(depth, gate.Task, block, entered));
+                tasks.Add(stateMachine
+                    ? distinctTypes
+                        ? StateMachineAsync_SampleDistinct<object, object>(depth, gate.Task, block, entered)
+                        : StateMachineAsync_SampleDeep(depth, gate.Task, block, entered)
+                    : RuntimeAsync_SampleDeep(depth, gate.Task, block, entered));
                 int workerIndex = i;
                 var worker = new Thread(() =>
                 {
@@ -79,7 +84,7 @@ namespace System.Threading.Tasks.Tests
                     }
                 }, async () =>
                 {
-                    listener.AddSource(AsyncProfilerEventSourceName, EventLevel.Informational, AllRuntimeAsyncKeywords);
+                    listener.AddSource(AsyncProfilerEventSourceName, EventLevel.Informational, stateMachine ? AllKeywords : AllRuntimeAsyncKeywords);
                     await received.Task.WaitAsync(TimeSpan.FromSeconds(30));
                 });
                 ParsedEventStream stream = ParseAllEvents(sampled);
@@ -89,15 +94,18 @@ namespace System.Threading.Tasks.Tests
                     Assert.Single(stream.All.Where(evt => evt.Sampled is { } sample &&
                         sample.TargetThreadId == threadId && sample.SamplingId == first.SamplingId));
                     SampledCallstack chain = Assert.Single(stream.SampledStates.Lookup(threadId, first.SamplingId)!);
-                    int expectedFrameCount = Math.Min(byte.MaxValue, depth + 1);
+                    int expectedFrameCount = Math.Min(byte.MaxValue, depth + 1 + (stateMachine ? 1 : 0));
                     Assert.InRange(chain.Frames.Count, 2, expectedFrameCount);
                     if (stream.MetadataEvents[0].EventBufferSize >= 4096)
                     {
                         Assert.Equal(expectedFrameCount, chain.Frames.Count);
                     }
-                    Assert.Equal(AsyncCallstackType.Runtime, chain.CallstackType);
-                    Assert.Equal(chain.Frames.Count, chain.Frames.Count(frame =>
-                        GetMethodNameFromMethodId(chain.CallstackType, frame.MethodId) == nameof(RuntimeAsync_SampleDeep)));
+                    Assert.Equal(stateMachine ? AsyncCallstackType.StateMachine : AsyncCallstackType.Runtime, chain.CallstackType);
+                    Assert.Equal(chain.Frames.Count - (stateMachine ? 1 : 0), chain.Frames.Count(frame =>
+                        GetMethodNameFromMethodId(chain.CallstackType, frame.MethodId) ==
+                            (stateMachine
+                                ? distinctTypes ? nameof(StateMachineAsync_SampleDistinct) : nameof(StateMachineAsync_SampleDeep)
+                                : nameof(RuntimeAsync_SampleDeep))));
                 }
             }
             finally
@@ -149,7 +157,7 @@ namespace System.Threading.Tasks.Tests
         }
 
         [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsNotMonoRuntime))]
-        public Task RuntimeAsync_CallstackSample_RequestingThread() => CallstackSample_RequestingThread();
+        public Task RuntimeAsync_CallstackSample_RequestingThread() => CallstackSample_RequestingThread(stateMachine: false);
 
         [ConditionalFact(typeof(AsyncProfilerTests), nameof(IsRuntimeAsyncAndThreadingSupported), nameof(IsNotMonoRuntime))]
         [DynamicDependency("Log", "System.Runtime.CompilerServices.AsyncProfilerEventSource", "System.Private.CoreLib")]
@@ -227,11 +235,14 @@ namespace System.Threading.Tasks.Tests
                 evt => evt.OsThreadId == workerId && evt.EventId == AsyncEventID.AsyncProfilerMetadata);
         }
 
-        private async Task CallstackSample_RequestingThread()
+        private async Task CallstackSample_RequestingThread(bool stateMachine)
         {
             using var listener = CreateListener(AllKeywords);
             var samplingLock = GetAsyncCallstackSamplingLock();
-            await RuntimeAsync_SampleRequestingThread(Sample);
+            if (stateMachine)
+                await StateMachineAsync_SampleRequestingThread(Sample);
+            else
+                await RuntimeAsync_SampleRequestingThread(Sample);
 
             void Sample()
             {
@@ -242,9 +253,11 @@ namespace System.Threading.Tasks.Tests
                     listener.RunWithCallback(sampled.Events.Enqueue, () => SampleAsyncCallstacks());
                 }
 
+                AsyncCallstackType kind = stateMachine ? AsyncCallstackType.StateMachine : AsyncCallstackType.Runtime;
+                string method = stateMachine ? nameof(StateMachineAsync_SampleRequestingThread) : nameof(RuntimeAsync_SampleRequestingThread);
                 Assert.Contains(ParseAllEvents(sampled).All, evt => evt.Sampled is { } snapshot &&
-                    snapshot.TargetThreadId == threadId && snapshot.CallstackType == AsyncCallstackType.Runtime &&
-                    snapshot.Frames.Any(frame => GetMethodNameFromMethodId(AsyncCallstackType.Runtime, frame.MethodId) == nameof(RuntimeAsync_SampleRequestingThread)));
+                    snapshot.TargetThreadId == threadId && snapshot.CallstackType == kind &&
+                    snapshot.Frames.Any(frame => GetMethodNameFromMethodId(kind, frame.MethodId) == method));
             }
         }
 
